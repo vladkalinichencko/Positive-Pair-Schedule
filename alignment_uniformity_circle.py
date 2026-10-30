@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Figure-3-style CIFAR-10 visualization on the unit circle.
+"""Two-dimensional diagnostics on the unit circle (Appendix C of the paper).
 
 This script trains the same contrastive objective and bandwidth schedulers as
-main.py, but replaces the projector output with two dimensions. It then plots:
+main.py, but replaces the projector output with two dimensions. It then checks
+the three assumptions of the mean-field model:
 
-1. distances between two augmented views of each validation image;
-2. Gaussian KDE of all validation embeddings in R^2;
-3. von Mises-Fisher KDE of their angles on S^1;
-4. the same two density views for selected CIFAR-10 classes.
+1. A1: the weighted negative terms of the two views of an image cancel, measured
+   against the drift that moves the anchor;
+2. A2: the background stays spread over the circle, shown as the embeddings and
+   the batch mean, and as the distribution of pair distances against an ideal
+   uniform sample;
+3. the positive-pair distance keeps a strictly positive floor.
 
-The plotting protocol follows Figure 3 of Wang & Isola (ICML 2020). Their
-public repository provides the alignment/uniformity losses, but not the code
-that generated that figure.
+It also draws the Figure-3-style densities of Wang & Isola (ICML 2020):
+distances between two augmented views, a Gaussian KDE of the embeddings in R^2,
+a von Mises-Fisher KDE of their angles on S^1, and the same two views for
+selected CIFAR-10 classes. Their public repository provides the alignment and
+uniformity losses, but not the code that generated that figure.
 """
 
 import argparse
@@ -125,6 +130,11 @@ def parse_arguments():
     parser.add_argument("--planar-bandwidth", type=float, default=0.08)
     parser.add_argument("--vmf-kappa", type=float, default=40.0)
     parser.add_argument("--kde-resolution", type=int, default=120)
+    parser.add_argument(
+        "--video",
+        action="store_true",
+        help="also render one MP4 per configuration; requires FFmpeg",
+    )
     parser.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto")
     parser.add_argument("--data-directory", type=Path, default=Path("data"))
     parser.add_argument(
@@ -212,9 +222,11 @@ def make_loaders(arguments):
         arguments.data_directory,
         train=False,
     )
-    selected_training_dataset = experiment.select_fraction(
+    selected_training_count = max(1, int(len(raw_training_dataset) * arguments.data_fraction))
+    selected_training_dataset = experiment.select_random_subset(
         raw_training_dataset,
-        arguments.data_fraction,
+        selected_training_count,
+        seed=experiment.RANDOM_SEED,
     )
     generator = torch.Generator().manual_seed(experiment.RANDOM_SEED)
 
@@ -275,10 +287,13 @@ def make_hyperparameters(configuration: CircleConfiguration, arguments):
         epochs=arguments.epochs,
         initial_temperature=configuration.initial_temperature,
         pps_alpha=configuration.pps_alpha,
-        propb_ema_beta=0.95,
+        cosine_temperature_minimum=experiment.COSINE_SETTINGS["cifar10"][0],
+        cosine_temperature_maximum=experiment.COSINE_SETTINGS["cifar10"][1],
+        cosine_period=experiment.COSINE_SETTINGS["cifar10"][2],
         steps_per_epoch=arguments.steps_per_epoch,
         evaluation_every=arguments.epochs,
         evaluation_samples=0,
+        probe_samples=0,
     )
 
 
@@ -327,7 +342,7 @@ def train_circle_encoder(configuration: CircleConfiguration, arguments, device: 
             optimizer.zero_grad(set_to_none=True)
             _, first_embeddings = model(first_view)
             _, second_embeddings = model(second_view)
-            loss, _, schedule_metrics = experiment.resolve_loss(
+            loss, schedule_metrics = experiment.resolve_loss(
                 hyperparameters,
                 bandwidth_scheduler,
                 first_embeddings,
@@ -433,12 +448,13 @@ def collect_positive_pair_distances(model: nn.Module, loader: DataLoader, device
 def collect_assumption_statistics(model: nn.Module, loader: DataLoader, device: torch.device, sigma: float):
     model.eval()
     tau = max(float(sigma) ** 2, 1e-8)
-    positive_minimum = math.inf
-    positive_sum = 0.0
+    positive_square_sum = 0.0
     positive_count = 0
-    background_norms = []
-    shared_negative_gaps = []
+    background_means = []
+    weighted_negative_gaps = []
     negative_distance_samples = []
+    positive_distance_samples = []
+    embedding_samples = []
 
     for first_view, second_view, _, _ in loader:
         _, first_embeddings = model(first_view.to(device, non_blocking=True))
@@ -448,46 +464,60 @@ def collect_assumption_statistics(model: nn.Module, loader: DataLoader, device: 
         batch_size = first.shape[0]
 
         positive_distance = (first - second).norm(dim=1)
-        positive_minimum = min(positive_minimum, positive_distance.min().item())
-        positive_sum += positive_distance.sum().item()
+        positive_distance_samples.append(positive_distance)
+        positive_square_sum += positive_distance.pow(2).sum().item()
         positive_count += batch_size
 
         embeddings = torch.cat([first, second], dim=0)
         total = embeddings.shape[0]
-        background_norms.append(embeddings.mean(dim=0).norm().item())
+        background_means.append(embeddings.mean(dim=0))
+        embedding_samples.append(embeddings)
 
         self_mask = torch.eye(total, dtype=torch.bool)
-        positive_mask = torch.zeros(total, total, dtype=torch.bool)
-        anchor_index = torch.arange(batch_size)
-        positive_mask[anchor_index, anchor_index + batch_size] = True
-        positive_mask[anchor_index + batch_size, anchor_index] = True
-        excluded = self_mask | positive_mask
-
+        positive_index = torch.cat([
+            torch.arange(batch_size) + batch_size,
+            torch.arange(batch_size),
+        ])
         pairwise_distance = torch.cdist(embeddings, embeddings)
+        positive_mask = torch.zeros(total, total, dtype=torch.bool)
+        positive_mask[torch.arange(total), positive_index] = True
+        excluded = self_mask | positive_mask
         negative_distance = pairwise_distance[~excluded]
         keep = torch.randperm(negative_distance.numel())[:2000]
         negative_distance_samples.append(negative_distance[keep])
 
         logits = (embeddings @ embeddings.t()) / tau
-        logits = logits.masked_fill(excluded, float("-inf"))
+        logits = logits.masked_fill(self_mask, float("-inf"))
         weights = torch.softmax(logits, dim=1)
-        negative_centroids = weights @ embeddings
-        first_centroid = negative_centroids[:batch_size]
-        second_centroid = negative_centroids[batch_size:]
-        gap = (first_centroid - second_centroid).norm(dim=1)
-        shared_negative_gaps.append(gap / first_centroid.norm(dim=1).clamp_min(1e-8))
+        positive_weight = weights[torch.arange(total), positive_index]
+        weighted_sum = weights @ embeddings
+        positive_term = positive_weight.unsqueeze(1) * embeddings[positive_index]
+        negative_term = weighted_sum - positive_term
+        first_term = negative_term[:batch_size]
+        second_term = negative_term[batch_size:]
+        gap = (first_term - second_term).norm(dim=1)
+        one_minus_positive = (1.0 - positive_weight).clamp_min(1e-8)
+        negative_centroid = negative_term / one_minus_positive.unsqueeze(1)
+        drift = embeddings[positive_index] - negative_centroid
+        drive = one_minus_positive * drift.norm(dim=1)
+        weighted_negative_gaps.append(gap / drive[:batch_size].clamp_min(1e-8))
 
-    shared_negative_gaps = torch.cat(shared_negative_gaps)
+    weighted_negative_gaps = torch.cat(weighted_negative_gaps)
     negative_distance_samples = torch.cat(negative_distance_samples)
+    positive_distance_samples = torch.cat(positive_distance_samples)
+    embedding_samples = torch.cat(embedding_samples)
+    keep_points = torch.randperm(embedding_samples.shape[0])[:VIDEO_SAMPLES]
+    background_mean = torch.stack(background_means).mean(dim=0)
 
     return {
         "applied_sigma": float(sigma),
-        "positive_distance_minimum": positive_minimum,
-        "positive_distance_mean": positive_sum / max(1, positive_count),
-        "background_mean_norm": float(np.mean(background_norms)),
-        "shared_negative_gap_mean": float(shared_negative_gaps.mean()),
-        "shared_negative_gaps": shared_negative_gaps,
+        "positive_rms": math.sqrt(positive_square_sum / max(1, positive_count)),
+        "background_mean": background_mean,
+        "background_mean_norm": float(background_mean.norm()),
+        "weighted_negative_gap_mean": float(weighted_negative_gaps.mean()),
         "negative_distances": negative_distance_samples,
+        "positive_distances": positive_distance_samples,
+        "embeddings": embedding_samples[keep_points],
     }
 
 
@@ -887,50 +917,96 @@ def render_training_video(result: CircleResult, arguments):
     return output_path
 
 
+def ideal_uniform_pair_distances(count: int, seed: int = 0):
+    generator = torch.Generator().manual_seed(seed)
+    angle = torch.rand(count, generator=generator) * 2 * math.pi
+    return (2 * torch.sin(angle / 2).abs())
+
+
+def draw_assumption_row(axes_row, result: CircleResult, statistics: list[dict], upto: int):
+    current = statistics[upto]
+    epochs = range(1, upto + 2)
+    weighted_gap = [item["weighted_negative_gap_mean"] for item in statistics[: upto + 1]]
+    positive_rms = [item["positive_rms"] for item in statistics[: upto + 1]]
+    applied_sigma = [item["applied_sigma"] for item in statistics[: upto + 1]]
+    total_epochs = len(statistics)
+
+    first_axis = axes_row[0]
+    first_axis.plot(epochs, weighted_gap, color="#1674b8")
+    first_axis.set(title=r"A1  $\|(1{-}w^+_i)\mu^-_i-(1{-}w^+_{i^+})\mu^-_{i^+}\|\,/\,(1{-}w^+_i)\|V_i\|$", xlabel="epoch")
+    first_axis.set_ylabel(f"{result.configuration.name}\nresidual / drift")
+    first_axis.set_xlim(1, max(2, total_epochs))
+    first_axis.set_ylim(bottom=0)
+
+    second_axis = axes_row[1]
+    circle_angle = np.linspace(0, 2 * np.pi, 256)
+    second_axis.plot(np.cos(circle_angle), np.sin(circle_angle), color="#bbbbbb", linewidth=1, zorder=1)
+    points = current["embeddings"].numpy()
+    second_axis.scatter(points[:, 0], points[:, 1], s=4, alpha=0.25, color="#1674b8", zorder=2)
+    mean_vector = current["background_mean"].numpy()
+    second_axis.scatter([0], [0], marker="o", s=40, color="#999999", zorder=3, label="ideal mean (origin)")
+    second_axis.scatter([mean_vector[0]], [mean_vector[1]], marker="x", s=80, color="#b81616", zorder=4,
+                        label=f"batch mean (norm {np.linalg.norm(mean_vector):.2f})")
+    second_axis.set(title=r"A2  embeddings on $S^1$, mean vs origin", xlim=(-1.25, 1.25), ylim=(-1.25, 1.25))
+    second_axis.set_aspect("equal")
+    second_axis.legend(fontsize=7, loc="upper right")
+
+    third_axis = axes_row[2]
+    negative = current["negative_distances"].numpy()
+    positive = current["positive_distances"].numpy()
+    ideal = ideal_uniform_pair_distances(len(negative)).numpy()
+    relative = lambda values: np.arange(len(values)) / max(1, len(values) - 1)
+    third_axis.scatter(relative(ideal), ideal, s=2, alpha=0.25, color="#bbbbbb", label="ideal uniform pairs")
+    third_axis.scatter(relative(negative), negative, s=2, alpha=0.3, color="#d78a65",
+                       label=r"negative $\|z_i-z_j\|$, $j\ne i,i^+$")
+    third_axis.scatter(relative(positive), positive, s=2, alpha=0.5, color="#1674b8",
+                       label=r"positive $\|z_i-z_{i^+}\|$")
+    third_axis.set(title="A2/A3  per-pair distances (unsorted)", xlabel="sample fraction", ylabel=r"$\ell_2$ distance",
+                   ylim=(0, 2.1), xlim=(0, 1))
+    third_axis.legend(fontsize=7, loc="center right")
+
+    fourth_axis = axes_row[3]
+    fourth_axis.plot(epochs, positive_rms, color="#1674b8", label=r"$\sqrt{p}$ (PPS signal)")
+    fourth_axis.set(title=r"A3  $\sqrt{p}$ stays above zero", xlabel="epoch")
+    fourth_axis.set_xlim(1, max(2, total_epochs))
+    fourth_axis.set_ylim(bottom=0)
+    fourth_axis.legend(fontsize=8)
+
+
+def save_single_assumption_figures(result: CircleResult, arguments):
+    statistics = result.epoch_assumption_statistics
+    run_directory = arguments.output_directory / result.configuration.name
+    run_directory.mkdir(parents=True, exist_ok=True)
+    names = ("assumption_a1.png", "assumption_a2_circle.png", "assumption_a2_pairs.png", "assumption_a3.png")
+    paths = []
+    for index, name in enumerate(names):
+        helper_figure, helper_axes = plt.subplots(1, 4, figsize=(22, 4.8))
+        draw_assumption_row(helper_axes, result, statistics, len(statistics) - 1)
+        source_axis = helper_axes[index]
+        source_axis.set_ylabel(source_axis.get_ylabel().split("\n")[-1])
+        helper_figure.savefig(
+            run_directory / name, dpi=170,
+            bbox_inches=source_axis.get_tightbbox(helper_figure.canvas.get_renderer()).transformed(
+                helper_figure.dpi_scale_trans.inverted()
+            ).expanded(1.06, 1.10),
+        )
+        plt.close(helper_figure)
+        paths.append(run_directory / name)
+    torch.save(
+        {"epoch_assumption_statistics": statistics, "final_assumption_statistics": result.final_assumption_statistics},
+        run_directory / "assumption_statistics.pt",
+    )
+    return paths
+
+
 def plot_assumption_checks(results: list[CircleResult], arguments):
     row_count = len(results)
-    figure, axes = plt.subplots(row_count, 4, figsize=(20, 4.4 * row_count), squeeze=False)
+    figure, axes = plt.subplots(row_count, 4, figsize=(22, 4.8 * row_count), squeeze=False)
 
     for row, result in enumerate(results):
         statistics = result.epoch_assumption_statistics
-        epochs = range(1, len(statistics) + 1)
-        shared_negative_gap = [item["shared_negative_gap_mean"] for item in statistics]
-        background_norm = [item["background_mean_norm"] for item in statistics]
-        positive_minimum = [item["positive_distance_minimum"] for item in statistics]
-        positive_mean = [item["positive_distance_mean"] for item in statistics]
-        applied_sigma = [item["applied_sigma"] for item in statistics]
-
-        first_axis = axes[row][0]
-        first_axis.plot(epochs, shared_negative_gap, color="#1674b8")
-        first_axis.set(title=r"A1  $\|\mu^-_i-\mu^-_{i^+}\|/\|\mu^-\|$", xlabel="epoch")
-        first_axis.set_ylabel(f"{result.configuration.name}\nrelative gap")
-        first_axis.set_ylim(bottom=0)
-
-        second_axis = axes[row][1]
-        second_axis.plot(epochs, background_norm, color="#1674b8")
-        second_axis.set(title=r"A2  $\|$batch mean$\|$", xlabel="epoch", ylabel="norm")
-        second_axis.set_ylim(bottom=0)
-
-        third_axis = axes[row][2]
-        final = result.final_assumption_statistics
-        third_axis.hist(
-            final["negative_distances"].numpy(),
-            bins=40, range=(0, 2), color="#d78a65", alpha=0.6, label="negative",
-        )
-        third_axis.hist(
-            result.positive_pair_distances.numpy(),
-            bins=40, range=(0, 2), color="#65a9d7", alpha=0.6, label="positive",
-        )
-        third_axis.set(title="A2  distances (final)", xlabel=r"$\ell_2$ distance", ylabel="count", xlim=(0, 2))
-        third_axis.legend(fontsize=8)
-
-        fourth_axis = axes[row][3]
-        fourth_axis.plot(epochs, positive_minimum, color="#b81616", label=r"min $d_+$")
-        fourth_axis.plot(epochs, positive_mean, color="#1674b8", label=r"mean $d_+$")
-        fourth_axis.plot(epochs, applied_sigma, color="#3aa757", linestyle="--", label=r"applied $\sigma$")
-        fourth_axis.set(title="A3  positive floor and bandwidth", xlabel="epoch")
-        fourth_axis.set_ylim(bottom=0)
-        fourth_axis.legend(fontsize=8)
+        draw_assumption_row(axes[row], result, statistics, len(statistics) - 1)
+        save_single_assumption_figures(result, arguments)
 
     figure.suptitle("Mean-field assumption checks: A1, A2, A3", fontsize=16, fontweight="bold")
     arguments.output_directory.mkdir(parents=True, exist_ok=True)
@@ -943,35 +1019,12 @@ def plot_assumption_checks(results: list[CircleResult], arguments):
 
 def render_assumption_video(result: CircleResult, arguments):
     statistics = result.epoch_assumption_statistics
-    figure, axes = plt.subplots(1, 3, figsize=(16, 4.5))
-    background_norm = [item["background_mean_norm"] for item in statistics]
-    positive_minimum = [item["positive_distance_minimum"] for item in statistics]
-    applied_sigma = [item["applied_sigma"] for item in statistics]
+    figure, axes = plt.subplots(1, 4, figsize=(22, 4.8))
 
     def update_frame(epoch):
         for axis in axes:
             axis.clear()
-
-        current = statistics[epoch]
-        axes[0].hist(current["shared_negative_gaps"].numpy(), bins=40, color="#1674b8", alpha=0.75)
-        axes[0].set(title="A1  shared-negative gap", xlabel="relative gap", ylabel="count")
-        axes[1].hist(
-            current["negative_distances"].numpy(),
-            bins=40, range=(0, 2), color="#d78a65", alpha=0.6, label="negative",
-        )
-        axes[1].hist(
-            result.epoch_positive_pair_distances[epoch].numpy(),
-            bins=40, range=(0, 2), color="#65a9d7", alpha=0.6, label="positive",
-        )
-        axes[1].set(title="A2  distances", xlabel=r"$\ell_2$ distance", xlim=(0, 2))
-        axes[1].legend(fontsize=8)
-        prefix = range(1, epoch + 2)
-        axes[2].plot(prefix, background_norm[: epoch + 1], color="#1674b8", label=r"A2 $\|$mean$\|$")
-        axes[2].plot(prefix, positive_minimum[: epoch + 1], color="#b81616", label=r"A3 min $d_+$")
-        axes[2].plot(prefix, applied_sigma[: epoch + 1], color="#3aa757", linestyle="--", label=r"$\sigma$")
-        axes[2].set(title="A2 and A3 over training", xlabel="epoch", xlim=(1, max(2, len(statistics))))
-        axes[2].set_ylim(bottom=0)
-        axes[2].legend(fontsize=8)
+        draw_assumption_row(axes, result, statistics, epoch)
         figure.suptitle(
             f"{result.configuration.name} — epoch {epoch + 1}/{len(statistics)}",
             fontsize=15, fontweight="bold",
@@ -998,18 +1051,22 @@ def main():
         result = train_circle_encoder(configuration, arguments, device)
         results.append(result)
 
-    video_paths = [
-        render_training_video(result, arguments)
-        for result in results
-    ]
-    assumption_video_paths = [
-        render_assumption_video(result, arguments)
-        for result in results
-    ]
     output_path = plot_results(results, arguments)
     assumption_path = plot_assumption_checks(results, arguments)
-    for video_path in video_paths + assumption_video_paths:
-        print(video_path)
+
+    if arguments.video:
+        video_paths = [
+            render_training_video(result, arguments)
+            for result in results
+        ]
+        assumption_video_paths = [
+            render_assumption_video(result, arguments)
+            for result in results
+        ]
+
+        for video_path in video_paths + assumption_video_paths:
+            print(video_path)
+
     print(output_path)
     print(assumption_path)
 
