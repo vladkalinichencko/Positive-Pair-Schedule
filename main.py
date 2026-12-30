@@ -74,10 +74,6 @@ STATIC_TEMPERATURES = (0.1, 0.2, 0.5, 1.0, 1.5, 2.0)
 DEFAULT_STATIC_TEMPERATURE = 0.2
 DEFAULT_INITIAL_TEMPERATURE = 0.5
 DEFAULT_PPS_ALPHA = 1.0
-# Numerical floor preventing division-by-zero / extreme logit overflow if views collapse;
-# well below normal SimCLR temperatures (0.05-2.0) so standard runs are unaffected.
-PPS_TEMPERATURE_MINIMUM = 1e-4
-
 # Kukleva et al. use tau in [0.1, 0.5] with period 200 on the CIFAR datasets and
 # tau in [0.1, 1] with period 400 on CIFAR100-LT, where the period is one full
 # cosine cycle of tau(t) = tau_min + (tau_max - tau_min) * (1 + cos(2 pi t / T)) / 2.
@@ -446,11 +442,7 @@ class BandwidthScheduler:
         schedule = self.hyperparameters.schedule
 
         if schedule == "pps":
-            next_temperature = max(
-                formula_metrics["formula/pps/temperature"],
-                PPS_TEMPERATURE_MINIMUM,
-            )
-            raw_next_sigma = math.sqrt(next_temperature)
+            raw_next_sigma = math.sqrt(formula_metrics["formula/pps/temperature"])
 
         else:
             raw_next_sigma = self.sigma

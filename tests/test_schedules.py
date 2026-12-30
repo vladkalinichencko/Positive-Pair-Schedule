@@ -76,26 +76,6 @@ class TestPPSAndUtilities(unittest.TestCase):
                 places=5,
             )
 
-    def test_pps_temperature_lower_clamp(self):
-        scheduler = main.BandwidthScheduler(make_hyperparameters(schedule="pps"))
-
-        for collapsed in (0.0, 1e-12, 1e-8):
-            scheduler.update_after_batch({"formula/pps/temperature": collapsed})
-            self.assertAlmostEqual(
-                scheduler.current_temperature(),
-                main.PPS_TEMPERATURE_MINIMUM,
-                places=10,
-            )
-            self.assertAlmostEqual(
-                scheduler.sigma,
-                math.sqrt(main.PPS_TEMPERATURE_MINIMUM),
-                places=10,
-            )
-
-        scheduler.update_after_batch({"formula/pps/temperature": 0.25})
-        self.assertAlmostEqual(scheduler.current_temperature(), 0.25, places=10)
-        self.assertAlmostEqual(scheduler.sigma, 0.5, places=10)
-
     def test_print_sweep_emits_valid_cli_flags(self):
         for sweep_name in main.SWEEPS:
             buffer = io.StringIO()
