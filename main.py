@@ -25,7 +25,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torchvision
 import torchvision.transforms as T
-from datasets import load_dataset
 from torch.utils.data import DataLoader, Dataset, Subset
 from tqdm import tqdm
 
@@ -75,6 +74,9 @@ STATIC_TEMPERATURES = (0.1, 0.2, 0.5, 1.0, 1.5, 2.0)
 DEFAULT_STATIC_TEMPERATURE = 0.2
 DEFAULT_INITIAL_TEMPERATURE = 0.5
 DEFAULT_PPS_ALPHA = 1.0
+# Numerical floor preventing division-by-zero / extreme logit overflow if views collapse;
+# well below normal SimCLR temperatures (0.05-2.0) so standard runs are unaffected.
+PPS_TEMPERATURE_MINIMUM = 1e-4
 
 # Kukleva et al. use tau in [0.1, 0.5] with period 200 on the CIFAR datasets and
 # tau in [0.1, 1] with period 400 on CIFAR100-LT, where the period is one full
@@ -444,7 +446,11 @@ class BandwidthScheduler:
         schedule = self.hyperparameters.schedule
 
         if schedule == "pps":
-            raw_next_sigma = math.sqrt(formula_metrics["formula/pps/temperature"])
+            next_temperature = max(
+                formula_metrics["formula/pps/temperature"],
+                PPS_TEMPERATURE_MINIMUM,
+            )
+            raw_next_sigma = math.sqrt(next_temperature)
 
         else:
             raw_next_sigma = self.sigma
@@ -664,7 +670,7 @@ def validate_hyperparameters(hyperparameters: TrainingHyperparameters):
 def print_sweep(sweep_name: str):
     for configuration in SWEEPS[sweep_name]:
         formatted_configuration = " ".join(
-            f"{name}={value}"
+            f"--{name.replace('_', '-')} {value}"
             for name, value in configuration.items()
         )
         print(f"python3 main.py {formatted_configuration}")
@@ -822,6 +828,8 @@ def select_random_subset_indices(indices: list[int], count: int, seed: int):
 
 
 def load_imagenet_split(environment: EnvironmentSettings, split: str):
+    from datasets import load_dataset
+
     cache_directory = environment.data_directory / "imagenet100"
     imagenet_split = load_dataset(
         "clane9/imagenet-100",
@@ -1103,12 +1111,17 @@ def train_step(runtime: TrainingRuntime, batch, epoch: int):
         runtime.hyperparameters.pps_alpha,
     )
     runtime.bandwidth_scheduler.update_after_batch(formula_metrics)
+    should_log = runtime.global_step % LOG_EVERY_STEPS == 0
     step_result = {
         "loss": loss.item(),
         "schedule_metrics": schedule_metrics,
         "formula_metrics": formula_metrics,
-        "effective_rank": metrics.effective_rank(torch.cat([first_embeddings, second_embeddings])),
     }
+
+    if should_log:
+        step_result["effective_rank"] = metrics.effective_rank(
+            torch.cat([first_embeddings, second_embeddings])
+        )
 
     return step_result
 
@@ -1162,7 +1175,11 @@ def evaluate(runtime: TrainingRuntime, epoch: int):
     }
 
     if runtime.environment.dataset == "cifar100_lt":
-        split_masks = metrics.frequency_splits(probe_features.labels, validation_features.labels)
+        split_masks = metrics.frequency_splits(
+            probe_features.labels,
+            validation_features.labels,
+            class_count=class_count,
+        )
 
         for split_name, split_mask in split_masks.items():
             if split_mask.any():
@@ -1513,14 +1530,19 @@ def run_is_complete(
     if not metrics_path.exists():
         return False
 
-    final_epoch = 0
+    final_evaluated_epoch = 0
 
     with metrics_path.open(encoding="utf-8") as metrics_file:
         for line in metrics_file:
             record = json.loads(line)
-            final_epoch = max(final_epoch, int(record.get("training/epoch", 0)))
 
-    return final_epoch >= hyperparameters.epochs
+            if "quality/knn_accuracy" in record:
+                final_evaluated_epoch = max(
+                    final_evaluated_epoch,
+                    int(record.get("training/epoch", 0)),
+                )
+
+    return final_evaluated_epoch >= hyperparameters.epochs
 
 
 def run_sweep(

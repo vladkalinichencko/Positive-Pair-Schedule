@@ -191,9 +191,18 @@ def rankme(features: torch.Tensor):
     return entropy.exp().item()
 
 
-def frequency_splits(training_labels: torch.Tensor, query_labels: torch.Tensor):
+def frequency_splits(
+    training_labels: torch.Tensor,
+    query_labels: torch.Tensor,
+    class_count: int | None = None,
+):
     """Many/medium/few masks of the query labels by the number of training images per class."""
-    class_counts = torch.bincount(training_labels)
+    minimum_length = max(
+        int(training_labels.max().item()) + 1 if training_labels.numel() else 0,
+        int(query_labels.max().item()) + 1 if query_labels.numel() else 0,
+        class_count or 0,
+    )
+    class_counts = torch.bincount(training_labels, minlength=minimum_length)
     query_counts = class_counts[query_labels]
     split_masks = {
         "many": query_counts > MANY_SHOT_MINIMUM,

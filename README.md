@@ -112,7 +112,7 @@ The compared rules:
 | `macl` | `τ = 0.1 (1 + 0.5 A)` with `A` the batch alignment, plus the detached gradient compensation (Huang et al.) |
 | `dystress` | per-pair `τ_ij` a cosine function of the similarity, clamped to `[0.07, 0.2]` (Manna et al.) |
 | `qiu` | per-anchor `τ_i` driven by the entropy of the anchor's softmax, initial 0.1, clamped to `[0.05, 0.7]`, robustness radius 0.3 (Qiu et al.) |
-| `pps` | `τ = α · d_eff²`, the mean squared distance between the two views of an image, `α = 1` |
+| `pps` | `σ = α · d_eff`, so `τ = α² · d_eff²` (mean squared distance `p` between the two views when `α = 1`), floored at `1e-4` for numerical stability |
 
 ## Metrics
 
